@@ -154,6 +154,7 @@
        font:inherit;font-size:.79rem;color:var(--muted);text-align:left;cursor:pointer;border-radius:10px;min-height:44px}
   .geo svg.pin{width:14px;height:14px;flex:0 0 auto;opacity:.8}
   .geo b{color:var(--ink);font-weight:700}
+  .geo .soft{opacity:.72}
   .geo.on{color:var(--el)} .geo.on b{color:var(--el)}
   .geo:active{background:var(--el-soft)}
   .facts{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
@@ -633,7 +634,7 @@ const state = {
   arrivals:[], status:null,
   fetchedAt:0, serverSkew:0, error:null, needsKeys:false,
   timer:null, tickTimer:null, nextRefreshAt:0,
-  alertedFor:null, lastAnnounce:-1, stale:false,
+  alertedFor:null, lastAnnounce:-1, stale:false, refreshPending:false,
   update:null, updatePath:null, updateBusy:false, updateDismissed:false, updateCheckedAt:store.get("updateCheckedAt", 0),
 };
 const MIGRATE_ROUTE = { "to-hayes":"to-work", "to-tcr":"to-home" };
@@ -673,7 +674,7 @@ const geo = {
   pos:null, at:0, accuracy:0, error:null,
   state:"idle",        // idle | prompt | ok | denied | unsupported | error
   verdict:null,        // near | far | held | unknown
-  manualUntil:0, watch:null, watchId:null,
+  manualUntil:0, watch:null, watchId:null, watchFailures:0,
 };
 
 function haversine(a, b){
@@ -682,7 +683,12 @@ function haversine(a, b){
   const h = Math.sin(dLat/2)**2 + Math.cos(rad(a[0]))*Math.cos(rad(b[0]))*Math.sin(dLon/2)**2;
   return 2*R*Math.asin(Math.min(1, Math.sqrt(h)));
 }
-function fmtDist(m){ return m < 950 ? (Math.round(m/10)*10) + " m" : (m/1000).toFixed(1) + " km"; }
+/* UK units: metres up close, miles for longer distances */
+function fmtDist(m){
+  const miles = m / 1609.344;
+  if(miles < 0.6) return (Math.round(m/10)*10) + " m";
+  return (miles < 10 ? miles.toFixed(1) : Math.round(miles)) + " mi";
+}
 
 /* coordinates for the two stations we care about, straight from TfL's route data */
 function stationCoords(){
@@ -811,10 +817,26 @@ function startGeoWatch(){
        whole feature, so the callback defers to pollGeoOnce's permission step. */
     NativeGeo.watchPosition(GEO_OPTS, (result, err) => {
       if(err && (!result || !result.coords)){
+        /* A permission refusal is terminal — stop everything, leave the honest
+           message, and never restart the watch. */
+        if(geoErrorState(err) === "denied"){
+          geo.state = "denied";
+          geo.error = (err && err.message) ? err.message : String(err);
+          renderGeo(); syncSheet();
+          return;
+        }
         if(geo.state === "ok") geoFail(err);
         else pollGeoOnce();
+        /* The native watch can die silently on its own (a fix that times out is
+           blacklisted natively and never comes back). Bring it back, a bounded
+           number of times, so the board is not stuck on a stale direction. */
+        geo.watchFailures++;
+        if(geo.watchFailures <= 3 && settings.geoOn && !document.hidden){
+          setTimeout(() => { if(settings.geoOn && !document.hidden) startGeoWatch(); }, geo.watchFailures * 8000);
+        }
         return;
       }
+      geo.watchFailures = 0;
       onPosition(result);
     }).then(id => { geo.watchId = id; }).catch(e => { geo.watch = null; pollGeoOnce(); });
     return;
@@ -833,7 +855,13 @@ function stopGeoWatch(){
     geo.watch = null;
   }
   if(NativeGeo && geo.watchId !== null && geo.watchId !== undefined){
-    try{ NativeGeo.clearWatch({ callbackId: geo.watchId }); }catch(e){}
+    /* The native plugin reads the watch id from the "id" key — the call
+       resolves once it is cleared, so the rejection is not a failure of the
+       app, just a stale id (e.g. an already-released watch). */
+    try{
+      const p = NativeGeo.clearWatch({ id: geo.watchId });
+      if(p && typeof p.catch === "function") p.catch(()=>{});
+    }catch(e){}
     geo.watchId = null;
   }
 }
@@ -924,7 +952,8 @@ function renderGeo(){
   if(geo.verdict === "held"){
     txt.innerHTML = `At <b>${esc(STATIONS[n.key].label)}</b> · keeping the direction you chose`;
   }else if(geo.verdict === "far" || !n){
-    txt.innerHTML = `Neither station is close · <b>${fmtDist(n.metres)}</b> to ${esc(STATIONS[n.key].abbr)}`;
+    txt.innerHTML = `Neither station is close · <b>${fmtDist(n.metres)}</b> to ${esc(STATIONS[n.key].abbr)} <span class="soft">(${fmtDist(n.otherMetres)} to ${esc(STATIONS[n.other].abbr)})</span> — <b>tap to switch direction</b>`;
+    line.dataset.act = "flip";
   }else{
     txt.innerHTML = `At <b>${esc(STATIONS[n.key].label)}</b> · ${fmtDist(n.metres)} away`;
   }
@@ -968,9 +997,40 @@ async function getJSON(path, params, opts){
    Line graph  (which stop comes after which)
    Cached: the railway rarely changes.
    ============================================================ */
+
+/* TfL splits each direction's route into several stopPointSequences — one per
+   lineString ("Shenfield \u2192 Stratford", "Acton \u2192 Hayes", and so on) — not
+   one continuous list. Keeping only the longest one left our two stations off
+   the stored sequence, so the direction hint was never recomputed. Chain the
+   segments so the full corridor is one ordered line. */
+function chainSegments(segments){
+  if(!segments || !segments.length) return null;
+  const segs = segments.filter(s => s && s.length > 1).map(s => s.slice());
+  if(!segs.length) return null;
+  segs.sort((a,b) => b.length - a.length);
+  let seq = segs[0].slice();
+  const used = [true];
+  for(let changed = true; changed;){
+    changed = false;
+    for(let i=1; i<segs.length; i++){
+      if(used[i]) continue;
+      const cap = segs[i];
+      if(cap[0] === seq[seq.length-1]){
+        seq = seq.concat(cap.slice(1)); used[i] = true; changed = true; continue;
+      }
+      if(cap[cap.length-1] === seq[0]){
+        seq = cap.concat(seq.slice(1)); used[i] = true; changed = true; continue;
+      }
+      /* same start or same end as the corridor: already part of it, or an
+         alternate branch — keep the one that is longer */
+    }
+  }
+  return seq;
+}
+
 async function loadGraph(force){
   const cached = store.get("graph", null);
-  const fresh = cached && (Date.now() - cached.at) < 12*3600e3;
+  const fresh = cached && cached.v === 2 && (Date.now() - cached.at) < 12*3600e3;
   if(cached && (fresh || !force)){
     state.nodes = cached.nodes; state.names = cached.names; state.graphAt = cached.at;
     state.seqIn = cached.seqIn || null; state.seqOut = cached.seqOut || null;
@@ -979,13 +1039,14 @@ async function loadGraph(force){
   }
   const nodes = {}, names = {}, coords = {};
   let ok = 0, err = null;
+  const segs = { inbound: [], outbound: [] };
   for(const dir of ["inbound","outbound"]){
     try{
       const seq = await getJSON(`/Line/${LINE}/Route/Sequence/${dir}`);
       (seq.stopPointSequences||[]).forEach(sp => {
         const pts = sp.stopPoint||[];
-        const field = dir === "inbound" ? "seqIn" : "seqOut";
-        if(!state[field] || pts.length > state[field].length) state[field] = pts.map(x => x.id);
+        if(!pts.length) return;
+        segs[dir].push(pts.map(x => x.id));
         pts.forEach(p => {
           if(p.id && p.name) names[p.id] = p.name;
           if(p.id && isFinite(p.lat) && isFinite(p.lon)) coords[p.id] = [Number(p.lat), Number(p.lon)];
@@ -999,6 +1060,8 @@ async function loadGraph(force){
       ok++;
     }catch(e){ err = e; }
   }
+  state.seqOut = chainSegments(segs.outbound);
+  state.seqIn = chainSegments(segs.inbound);
   if(ok === 0){
     if(cached){
       state.nodes = cached.nodes; state.names = cached.names; state.graphAt = cached.at;
@@ -1010,7 +1073,7 @@ async function loadGraph(force){
   }
   state.nodes = nodes; state.names = names; state.graphAt = Date.now();
   state.coords = Object.assign({}, state.coords, coords);
-  store.set("graph", { at:state.graphAt, nodes, names, coords, seqIn:state.seqIn, seqOut:state.seqOut });
+  store.set("graph", { v:2, at:state.graphAt, nodes, names, coords, seqIn:state.seqIn, seqOut:state.seqOut });
   store.set("coords", state.coords);      // kept on its own so location still works offline
   return "live";
 }
@@ -1851,7 +1914,8 @@ function renderUpdate(){
    Refresh loop
    ============================================================ */
 async function refresh(manual){
-  if(state.loading) return;
+  const routeAtStart = state.route;
+  if(state.loading){ state.refreshPending = true; return; }
   state.loading = true;
   try{
     /* a cached graph can carry a full stop map while `coords` is empty (an
@@ -1900,6 +1964,13 @@ async function refresh(manual){
     }
     if(PULL.held){ PULL.held = false; setPull(0); }
     if(manual) { try{ navigator.vibrate && navigator.vibrate(15); }catch(e){} }
+    /* The direction can flip mid-flight (a fix arriving at the wrong moment).
+       The board on screen belongs to the old direction — fetch once more for
+       the new one, rather than leaving two directions on the same board. */
+    if(state.route !== routeAtStart || state.refreshPending){
+      state.refreshPending = false;
+      refresh();
+    }
   }
   // empty list but station resolved: the id may be a parent id with no predictions
   if(!state.error && state.arrivals.length === 0 && !settings.demo){
@@ -2179,6 +2250,18 @@ $("geoLine").addEventListener("click", () => {
     $("geoText").textContent = "Asking your phone…";
     geo.state = "idle"; geo.error = null;
     askGeoPermission().then(() => { startGeoWatch(); pollGeoOnce(); });
+    return;
+  }
+  /* far from both stations: tapping the line switches the direction — the
+     automatic flip only fires inside the near gate, so this is the honest
+     way to choose a direction when the phone cannot say where you are */
+  if(act === "flip"){
+    const dir = state.route === "to-work" ? "to-home" : "to-work";
+    geo.manualUntil = Date.now() + MANUAL_HOLD;
+    setRoute(dir);
+    const n = nearestStation();
+    if(n && n.metres <= NEAR_METRES && n.route !== dir) geo.verdict = "held";
+    renderGeo();
     return;
   }
   if(act !== "refresh") return;

@@ -3,6 +3,33 @@
 Worth-noting changes only. The version in `package.json` and `versionName` in
 `android/app/build.gradle` move together; tags are the version with a `v` in front.
 
+## 1.6.1 — 2026-12-02
+
+Direction follows your location for real — and the board stays honest when it can't
+
+- Fixed: the board kept the old direction's arrivals after the direction flipped
+  mid-flight. `refresh()` used to drop the fetch that followed a flip, so the hero
+  told you one thing and the list another. A refresh requested while one is in
+  flight now re-fetches the moment the in-flight one lands, and a route change
+  mid-flight triggers a fresh fetch too
+- Fixed: the stored line map kept only the longest stopPointSequence for each
+  direction — a 13-stop eastern section with neither station in it — so the
+  direction hint was never recomputed. The segments are now chained into the full
+  corridor (27 stops each way, TCR idx 16, Hayes idx 24) and re-fetched from the
+  network once their cache version is stale
+- Fixed: distances were shown in kilometres. The UK version shows metres up close
+  and miles further out
+- Fixed: a native watch that dies on its own (a fix timing out blacklists the
+  watch and it never comes back) left the board stuck on a stale direction. It is
+  now brought back a bounded number of times, while a permission refusal stays
+  terminal
+- Fixed: clearing the native watch passed the wrong key (`callbackId` instead of
+  `id`), leaking a live watch on every retry, settings toggle and visibility
+  cycle
+- When neither station is close, the line now says which is nearer — with both
+  distances — and tapping it switches the direction (the automatic flip only
+  fires inside 600 m), instead of only refreshing forever
+
 ## 1.6.0 — 2026-11-17
 
 Location works again: it reads the permission the phone actually granted
