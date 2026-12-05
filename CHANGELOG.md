@@ -3,6 +3,32 @@
 Worth-noting changes only. The version in `package.json` and `versionName` in
 `android/app/build.gradle` move together; tags are the version with a `v` in front.
 
+## 1.6.2 — 2026-12-05
+
+A review pass over the whole app: small fixes, honest edges, a safer web build
+
+- Fixed: under ten minutes the hero countdown could flash "1:00" for one second
+  before settling on "1:59" — the minutes were floored while the seconds were
+  rounded independently. Both now come from one rounded total
+- Fixed: the one-second countdown loop was never paused when the app went to the
+  background — the visibility handler cleared a timer variable that was never
+  set, so the board kept ticking (and re-rendering) hidden, burning battery
+- Removed dead code: the "try the alternate station id" retry in `refresh()`
+  could never fire, because nothing ever set the fallback ids it read
+- Pull-to-refresh no longer drags the board underneath while the line-status or
+  what's-new sheet is open
+- The footer dot is now amber, not green, while the board shows remembered
+  times after a network failure — the text already said "from memory"; the
+  colour now agrees
+- The two settings selects with no visible label (warn-ahead minutes,
+  appearance) now announce themselves to screen readers
+- The release-feed and checksum fetches have a 15-second timeout, so the update
+  button can no longer hang on "Checking…" forever
+- Fixed a stray pair of `<b>` tags in the download-progress banner
+- Web build hardened: a Content-Security-Policy (connect restricted to the TfL
+  and GitHub APIs), a web app manifest with a real icon for "Add to Home
+  screen", and a preconnect to api.tfl.gov.uk for a quicker first fetch
+
 ## 1.6.1 — 2026-12-02
 
 Direction follows your location for real — and the board stays honest when it can't

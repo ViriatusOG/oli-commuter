@@ -11,6 +11,9 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Next Elizabeth">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.tfl.gov.uk https://api.github.com; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="preconnect" href="https://api.tfl.gov.uk">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236600cc'/%3E%3Crect x='8' y='26' width='48' height='12' rx='6' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='9' fill='none' stroke='%23fff' stroke-width='5'/%3E%3C/svg%3E">
 <style>
   /* ---------- theme ---------- */
@@ -250,6 +253,7 @@
   .foot #updated{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
   .foot .dot{width:6px;height:6px;border-radius:50%;background:var(--muted);flex:0 0 auto}
   .foot .dot.ok{background:var(--ok)}
+  .foot .dot.stale{background:var(--warn)}
   .foot .dot.bad{background:var(--bad)}
   .foot .grow{flex:1 1 auto}
 
@@ -508,7 +512,7 @@
   </label>
   <div class="field">
     <span class="lbl"><b>Warn me this far ahead</b><span>Minutes before it arrives.</span></span>
-    <select class="txt" id="optAlertMins" style="width:110px"><option>1</option><option>2</option><option>3</option><option>5</option></select>
+    <select class="txt" id="optAlertMins" aria-label="Warn me this far ahead" style="width:110px"><option>1</option><option>2</option><option>3</option><option>5</option></select>
   </div>
 
   <h3>Location</h3>
@@ -532,7 +536,7 @@
   </label>
   <div class="field">
     <span class="lbl"><b>Appearance</b><span>Follows the phone unless you pick one.</span></span>
-    <select class="txt" id="optTheme" style="width:130px"><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
+    <select class="txt" id="optTheme" aria-label="Appearance" style="width:130px"><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
   </div>
 
   <h3>TfL data</h3>
@@ -993,6 +997,15 @@ async function getJSON(path, params, opts){
   return res.json();
 }
 
+/* fetch with a hard timeout: a hung connection must not leave a button stuck
+   on "Checking…" forever */
+async function fetchTO(url, opts, ms){
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), ms || 15000);
+  try{ return await fetch(url, Object.assign({}, opts || {}, { signal: ctrl.signal })); }
+  finally{ clearTimeout(to); }
+}
+
 /* ============================================================
    Line graph  (which stop comes after which)
    Cached: the railway rarely changes.
@@ -1221,7 +1234,7 @@ async function loadArrivals(){
   state.arrivals = raw;
   state.fetchedAt = Date.now();
   state.stale = false;
-  if(raw.length){ store.set("id."+key, id); store.del("triedAlt."+key); }   // remember what worked
+  if(raw.length){ store.set("id."+key, id); }   // remember what worked
   store.set("snapshot."+state.route, { at:Date.now(), arrivals:raw.slice(0,40), status:state.status });
 }
 
@@ -1378,7 +1391,10 @@ function sampleArrivals(){
 let wasDue = null;
 function heroCountdown(m, secs){
   if(m < 1)   return { big:"Due",  small:"" };
-  if(m < 10)  return { big:String(Math.floor(m)) + ":" + pad2(secs%60), small:"min" };
+  /* minutes and seconds come from one rounded total, so the pair can never
+     disagree (a floored minute next to a rounded seconds remainder used to
+     flash "1:00" for a second before settling on "1:59") */
+  if(m < 10){ const total = clamp(Math.floor(secs), 60, 5999); return { big:String(Math.floor(total/60)) + ":" + pad2(total%60), small:"min" }; }
   if(m < 60)  return { big:String(Math.floor(m)), small:"min" };
   return { big:Math.floor(m/60)+"h"+pad2(Math.round(m%60)), small:"" };
 }
@@ -1688,7 +1704,7 @@ function renderFooter(){
     upd.textContent = (state.fetchedAt ? "Last good look " + fmtClock(new Date(state.fetchedAt)) + " · " : "") + state.error.message;
     return;
   }
-  dot.className = "dot ok";
+  dot.className = state.stale ? "dot stale" : "dot ok";
   const inNext = settings.auto && state.nextRefreshAt ? Math.max(0, Math.round((state.nextRefreshAt - Date.now())/1000)) : null;
   upd.textContent = (state.fetchedAt ? `Live · updated ${fmtClock(new Date(state.fetchedAt))}` : "Waiting for TfL…")
     + (inNext !== null ? ` · next in ${inNext}s` : "")
@@ -1781,7 +1797,7 @@ const UPDATE = {
     }catch(e){ return null; }
   },
   async latest(){
-    const r = await fetch(this.api, { headers: { "User-Agent": "oli-commuter" } });
+    const r = await fetchTO(this.api, { headers: { "User-Agent": "oli-commuter" } });
     if(!r.ok) throw new ApiError("http", r.status, "Could not reach the release feed");
     const j = await r.json();
     const assets = j.assets || [];
@@ -1794,7 +1810,7 @@ const UPDATE = {
   async sha256For(u){
     if(!u.shaUrl) return null;
     try{
-      const r = await fetch(u.shaUrl, { headers: { "User-Agent": "oli-commuter" } });
+      const r = await fetchTO(u.shaUrl, { headers: { "User-Agent": "oli-commuter" } });
       if(!r.ok) return null;
       const m = (await r.text()).match(/[0-9a-fA-F]{64}/);
       return m ? m[0].toLowerCase() : null;
@@ -1889,7 +1905,7 @@ function renderUpdate(){
     slot.innerHTML = `<div class="banner" data-sev="update" role="status">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
       <div class="body"><b>Downloading Oli Commuter ${esc(u.version)}</b>
-        <span>It keeps going while you use the board.<b> <b>${Math.round(u.pct)}%</b>${mb}</b></span>
+        <span>It keeps going while you use the board. <b>${Math.round(u.pct)}%</b>${mb}</span>
         <div class="dlbar"><i style="width:${clamp(u.pct,2,100)}%"></i></div></div></div>`;
     return;
   }
@@ -1972,15 +1988,6 @@ async function refresh(manual){
       refresh();
     }
   }
-  // empty list but station resolved: the id may be a parent id with no predictions
-  if(!state.error && state.arrivals.length === 0 && !settings.demo){
-    const key = originKey(), cached = store.get("id."+key, null);
-    const alt = (STATIONS[key].fallback||[]).find(f => f !== cached);
-    if(alt && !store.get("triedAlt."+key, false)){
-      store.set("triedAlt."+key, true); store.set("id."+key, alt); state.ids[key] = alt;
-      state.arrivals = []; await refresh();
-    }
-  }
 }
 
 function scheduleLoop(){
@@ -1989,7 +1996,8 @@ function scheduleLoop(){
 }
 
 document.addEventListener("visibilitychange", () => {
-  if(document.hidden){ clearInterval(state.timer); state.timer = null; return; }
+  if(document.hidden){ clearInterval(state.tickTimer); state.tickTimer = null; return; }
+  scheduleLoop();
   tick();
   if(settings.auto && (!state.nextRefreshAt || Date.now() - state.fetchedAt > settings.refreshMs)) refresh();
 });
@@ -2016,7 +2024,7 @@ function setPull(dy, opts){
 
 function pullStart(e){
   if(e.touches.length !== 1 || state.loading || PULL.held) return;
-  if(!$("sheet").hidden || !$("setupSheet").hidden || !$("routeSheet").hidden || (e.target.closest && e.target.closest(".sheet"))) return;
+  if(!$("sheet").hidden || !$("setupSheet").hidden || !$("routeSheet").hidden || !$("statusSheet").hidden || !$("newsSheet").hidden || (e.target.closest && e.target.closest(".sheet"))) return;
   if(window.scrollY > 6) return;
   const t = e.touches[0];
   PULL.active = true; PULL.mode = "maybe";
@@ -2499,6 +2507,11 @@ let geoDeferred = !store.get("setupSeen", false);
 if(settings.geoOn && !geoDeferred){ startGeoWatch(); pollGeoOnce(); }
 if(isNativeApp() && Date.now() - state.updateCheckedAt > UPDATE.staleMs){ UPDATE.check(false); }
 const NOTES = {
+  "1.6.2": [
+    "A review pass over the whole app: the countdown no longer flashes the wrong seconds under ten minutes, and the hidden app no longer keeps a one-second loop running.",
+    "The footer dot goes amber while the board is showing remembered times, not just live ones.",
+    "Faster and safer on the web: a content security policy, a proper icon when added to a home screen, and a quicker first fetch."
+  ],
   "1.5.7": [
     "The \u201cDirect \u00b7 no changes\u201d pill is gone. Every train on this board already runs straight to your other station \u2014 saying so on every screen was noise, not news."
   ],

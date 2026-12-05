@@ -18,3 +18,9 @@ android/capacitor-cordova-android-plugins/build/
 *.iml
 .DS_Store
 __pycache__/
+
+# review scaffolding: UI/UX audit harness, screenshots and working notes
+.review/
+review-assets/
+UI-UX-REVIEW-part1.md
+UI-UX-REFINEMENT.md

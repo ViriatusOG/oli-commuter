@@ -1,0 +1,14 @@
+{
+  "name": "Oli Commuter",
+  "short_name": "Oli Commuter",
+  "description": "Live Elizabeth line departures that actually stop at your two stations, built for a phone on the platform.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#f3f2f7",
+  "theme_color": "#6600cc",
+  "icons": [
+    { "src": "icon.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "any" },
+    { "src": "icon-192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" }
+  ]
+}
